@@ -17,19 +17,22 @@ import (
 	"github.com/nathfavour/autocommiter.go/internal/git"
 	"github.com/nathfavour/autocommiter.go/internal/models"
 	"github.com/nathfavour/autocommiter.go/internal/processor"
+	"github.com/nathfavour/autocommiter.go/internal/provider"
 	"github.com/spf13/cobra"
 )
 
 var (
-rootCmd = &cobra.Command{
-		Use:     "autocommiter",
-		Short:   "Auto-generate git commit messages using AI",
+	rootCmd = &cobra.Command{
+		Use:   "autocommiter",
+		Short: "Auto-generate git commit messages using AI",
 	}
-	repoPath string
-	noPush   bool
-	noSecure bool
-	force    bool
-	user     string
+	repoPath     string
+	noPush       bool
+	noSecure     bool
+	force        bool
+	user         string
+	providerFlag string
+	secretIDFlag string
 
 	// Version metadata fallbacks
 	version = "dev"
@@ -58,6 +61,7 @@ func main() {
 
 	rootCmd.Version = fmt.Sprintf("%s (%s, %s)", version, commit, date)
 	rootCmd.PersistentPreRunE = func(cmd *cobra.Command, args []string) error {
+		config.SetCLIOverrides(providerFlag, secretIDFlag)
 		if user != "" && cmd.Name() != "fix" {
 			return processor.SetupUser(repoPath, user)
 		}
@@ -72,6 +76,8 @@ func main() {
 	rootCmd.PersistentFlags().BoolVar(&noSecure, "no-secure", false, "Skip SECURE_MODE checks for this run")
 	rootCmd.PersistentFlags().BoolVarP(&force, "force", "f", false, "Don't ask for confirmation before committing")
 	rootCmd.PersistentFlags().StringVarP(&user, "user", "u", "", "Set default GitHub user for this repository")
+	rootCmd.PersistentFlags().StringVar(&providerFlag, "provider", "", "AI provider: auto, openrouter, or github")
+	rootCmd.PersistentFlags().StringVar(&secretIDFlag, "secret-id", "", "Kylrix vault secret ID (or share URL) used to resolve API keys")
 
 	var generateCmd = &cobra.Command{
 		Use:   "generate",
@@ -155,14 +161,21 @@ func main() {
 
 	var setApiKeyCmd = &cobra.Command{
 		Use:   "set-api-key [KEY]",
-		Short: "Set GitHub API key (optional if 'gh auth login' is used)",
-		Long:  "Set your GitHub Models API key. Note: This is optional if you are already authenticated with the GitHub CLI ('gh auth login').",
+		Short: "Set an API key (GitHub Models or OpenRouter)",
+		Long:  "Set your API key. Use --provider openrouter for an OpenRouter key, or pass a key starting with 'sk-or-' to auto-detect OpenRouter. GitHub Models keys are optional if you are authenticated with the GitHub CLI ('gh auth login').",
 		RunE: func(cmd *cobra.Command, args []string) error {
+			label := "API"
+			selected := provider.Normalize(providerFlag)
+			if selected == "openrouter" {
+				label = "OpenRouter API"
+			} else if selected == "github" {
+				label = "GitHub API"
+			}
 			var key string
 			if len(args) > 0 {
-				key = args[0]
+				key = strings.TrimSpace(args[0])
 			} else {
-				fmt.Print(color.CyanString("Enter GitHub API key (will be stored securely): "))
+				fmt.Print(color.CyanString("Enter %s key (will be stored securely): ", label))
 				reader := bufio.NewReader(os.Stdin)
 				key, _ = reader.ReadString('\n')
 				key = strings.TrimSpace(key)
@@ -172,10 +185,27 @@ func main() {
 				return fmt.Errorf("API key cannot be empty")
 			}
 
+			isOpenRouter := selected == "openrouter" || (selected != "github" && strings.HasPrefix(strings.ToLower(key), "sk-or-"))
+			if isOpenRouter {
+				if err := config.SetOpenRouterAPIKey(key); err != nil {
+					return err
+				}
+				if err := config.SetProvider("openrouter"); err != nil {
+					return err
+				}
+				color.Green("✓ OpenRouter API key saved!")
+				return nil
+			}
+
 			if err := config.SetAPIKey(key); err != nil {
 				return err
 			}
-			color.Green("✓ API key saved!")
+			if selected == "github" {
+				if err := config.SetProvider("github"); err != nil {
+					return err
+				}
+			}
+			color.Green("✓ GitHub API key saved!")
 			return nil
 		},
 	}
@@ -186,8 +216,33 @@ func main() {
 		Use:   "get-api-key",
 		Short: "Get stored API key",
 		Run: func(cmd *cobra.Command, args []string) {
+			cfg, _ := config.LoadMergedConfig(repoPath)
+			orKey := ""
+			if cfg.OpenRouterAPIKey != nil {
+				orKey = strings.TrimSpace(*cfg.OpenRouterAPIKey)
+			}
 			key, _ := config.GetAPIKey()
 			token := auth.GetToken(key)
+
+			selected := provider.Normalize(providerFlag)
+			showOpenRouter := selected == "openrouter" || (selected != "github" && key == "" && token == "" && orKey != "")
+			if showOpenRouter {
+				if rawKey {
+					fmt.Print(orKey)
+					return
+				}
+				if orKey != "" {
+					masked := "****"
+					if len(orKey) > 8 {
+						masked = orKey[:4] + "..." + orKey[len(orKey)-4:]
+					}
+					color.Cyan("🔑 OpenRouter API Key: %s", color.YellowString(masked))
+				} else {
+					color.Yellow("ℹ️ No OpenRouter API key set.")
+					color.Cyan("👉 Use 'set-api-key --provider openrouter <key>' or configure a Kylrix secret ID")
+				}
+				return
+			}
 
 			if rawKey {
 				if token != "" {
@@ -218,16 +273,30 @@ func main() {
 
 	var refreshModelsCmd = &cobra.Command{
 		Use:   "refresh-models",
-		Short: "Refresh available AI models from GitHub Models API",
+		Short: "Refresh available AI models from the configured provider",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			apiKey, _ := config.GetAPIKey()
-			token := auth.GetToken(apiKey)
-			if token == "" {
-				return fmt.Errorf("API key not set and GitHub CLI not authenticated. Use 'set-api-key' or 'gh auth login'")
+			cfg, _ := config.LoadMergedConfig(repoPath)
+			resolved, err := provider.Resolve(cfg, repoPath)
+			if err != nil {
+				return err
+			}
+
+			if resolved.Provider == "openrouter" {
+				color.Cyan("🔄 Fetching models from OpenRouter API...")
+				success, msg, count, err := models.RefreshOpenRouterModelList(resolved.APIKey)
+				if err != nil {
+					return err
+				}
+				if success {
+					color.Green("✓ %d OpenRouter models cached", count)
+				} else {
+					color.Red("✗ %s", msg)
+				}
+				return nil
 			}
 
 			color.Cyan("🔄 Fetching models from GitHub Models API...")
-			success, msg, count, err := models.RefreshModelList(apiKey)
+			success, msg, count, err := models.RefreshModelList(resolved.APIKey)
 			if err != nil {
 				return err
 			}
@@ -246,7 +315,7 @@ func main() {
 		Use:   "list-models",
 		Short: "List available AI models",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			available, err := models.ListAvailableModels()
+			available, err := models.ListAvailableModelsForProvider(providerForModelCommands())
 			if err != nil {
 				return err
 			}
@@ -276,7 +345,7 @@ func main() {
 		Use:   "select-model",
 		Short: "Select default AI model",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			available, err := models.ListAvailableModels()
+			available, err := models.ListAvailableModelsForProvider(providerForModelCommands())
 			if err != nil || len(available) == 0 {
 				return fmt.Errorf("no models available")
 			}
@@ -449,11 +518,79 @@ func main() {
 	}
 	rootCmd.AddCommand(toggleSecureBulkyCmd)
 
+	var setSecretIDCmd = &cobra.Command{
+		Use:   "set-secret-id [ID|SHARE_URL]",
+		Short: "Set the Kylrix vault secret ID used to resolve API keys",
+		Long:  "Store a Kylrix vault secret ID (or public share URL) in config. Autocommiter resolves it via Kylrix MCP and reads OpenRouter env vars from the secret.",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var id string
+			if len(args) > 0 {
+				id = strings.TrimSpace(args[0])
+			} else {
+				fmt.Print(color.CyanString("Enter Kylrix secret ID or share URL: "))
+				reader := bufio.NewReader(os.Stdin)
+				id, _ = reader.ReadString('\n')
+				id = strings.TrimSpace(id)
+			}
+			if id == "" {
+				return fmt.Errorf("secret ID cannot be empty")
+			}
+			if err := config.SetSecretID(id); err != nil {
+				return err
+			}
+			color.Green("✓ Kylrix secret ID saved!")
+			return nil
+		},
+	}
+	rootCmd.AddCommand(setSecretIDCmd)
+
+	var rawSecretID bool
+	var getSecretIDCmd = &cobra.Command{
+		Use:   "get-secret-id",
+		Short: "Show the configured Kylrix secret ID",
+		Run: func(cmd *cobra.Command, args []string) {
+			id, _ := config.GetSecretID()
+			if rawSecretID {
+				fmt.Print(id)
+				return
+			}
+			if id != "" {
+				color.Cyan("🔐 Kylrix Secret ID: %s", color.YellowString(id))
+			} else {
+				color.Yellow("ℹ️ No Kylrix secret ID set. Use 'set-secret-id <id>' or --secret-id")
+			}
+		},
+	}
+	getSecretIDCmd.Flags().BoolVar(&rawSecretID, "raw", false, "Output raw secret ID")
+	rootCmd.AddCommand(getSecretIDCmd)
+
+	var setProviderCmd = &cobra.Command{
+		Use:   "set-provider [auto|openrouter|github]",
+		Short: "Set the AI provider",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 0 {
+				current, _ := config.GetProvider()
+				color.Cyan("🤖 Current Provider: %s", color.YellowString(current))
+				return nil
+			}
+			normalized := provider.Normalize(args[0])
+			if normalized != "auto" && normalized != "openrouter" && normalized != "github" {
+				return fmt.Errorf("unsupported provider %q (use auto, openrouter, or github)", args[0])
+			}
+			if err := config.SetProvider(normalized); err != nil {
+				return err
+			}
+			color.Green("✓ Provider set to %s", color.CyanString(normalized))
+			return nil
+		},
+	}
+	rootCmd.AddCommand(setProviderCmd)
+
 	var getConfigCmd = &cobra.Command{
 		Use:   "get-config",
 		Short: "Display current configuration",
 		Run: func(cmd *cobra.Command, args []string) {
-			cfg, _ := config.LoadConfig()
+			cfg, _ := config.LoadMergedConfig(repoPath)
 			color.New(color.FgCyan, color.Bold).Println("⚙️  Configuration:")
 
 			color.Cyan("Authentication:")
@@ -474,6 +611,46 @@ func main() {
 					color.New(color.Faint).Println("  (Use 'set-api-key' or 'gh auth login')")
 				}
 			}
+
+			color.Cyan("\nProvider:")
+			cfgProvider := "auto"
+			if cfg.Provider != nil && *cfg.Provider != "" {
+				cfgProvider = *cfg.Provider
+			}
+			fmt.Printf("  %s\n", color.YellowString(cfgProvider))
+
+			color.Cyan("\nOpenRouter API Key:")
+			if cfg.OpenRouterAPIKey != nil && *cfg.OpenRouterAPIKey != "" {
+				key := *cfg.OpenRouterAPIKey
+				masked := "****"
+				if len(key) > 8 {
+					masked = key[:4] + "..." + key[len(key)-4:]
+				}
+				fmt.Printf("  %s\n", color.YellowString(masked))
+			} else {
+				color.New(color.Faint).Println("  Not set (can be read from Kylrix secret / OPENROUTER_API_KEY)")
+			}
+
+			color.Cyan("\nKylrix Secret ID:")
+			if cfg.SecretID != nil && *cfg.SecretID != "" {
+				fmt.Printf("  %s\n", color.YellowString(*cfg.SecretID))
+			} else {
+				color.New(color.Faint).Println("  Not set (use 'set-secret-id' or --secret-id)")
+			}
+
+			color.Cyan("\nMCP (Kylrix):")
+			mcpMode := "auto (cloud https://kylrix.tech/mcp, Kylrix CLI fallback, local fallback)"
+			mcpURL := "https://kylrix.tech/mcp"
+			if cfg.MCP != nil {
+				if cfg.MCP.Mode != "" {
+					mcpMode = cfg.MCP.Mode
+				}
+				if cfg.MCP.URL != "" {
+					mcpURL = cfg.MCP.URL
+				}
+			}
+			fmt.Printf("  Mode: %s\n", color.YellowString(mcpMode))
+			fmt.Printf("  Endpoint: %s\n", color.YellowString(mcpURL))
 
 			color.Cyan("\nSelected Model:")
 			model := "gpt-4o-mini"
@@ -703,6 +880,30 @@ func main() {
 	if err := rootCmd.Execute(); err != nil {
 		os.Exit(1)
 	}
+}
+
+func providerForModelCommands() string {
+	cfg, _ := config.LoadMergedConfig(repoPath)
+	p := "auto"
+	if cfg.Provider != nil {
+		p = provider.Normalize(*cfg.Provider)
+	}
+	if p == "openrouter" || p == "github" {
+		return p
+	}
+	if cfg.OpenRouterAPIKey != nil && strings.TrimSpace(*cfg.OpenRouterAPIKey) != "" {
+		return "openrouter"
+	}
+	if cfg.SecretID != nil && strings.TrimSpace(*cfg.SecretID) != "" {
+		return "openrouter"
+	}
+	for _, entry := range os.Environ() {
+		eq := strings.Index(entry, "=")
+		if eq > 0 && strings.Contains(strings.ToLower(entry[:eq]), "openrouter") && strings.TrimSpace(entry[eq+1:]) != "" {
+			return "openrouter"
+		}
+	}
+	return "github"
 }
 
 func formatBool(b bool) string {

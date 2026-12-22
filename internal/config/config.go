@@ -7,23 +7,60 @@ import (
 	"path/filepath"
 )
 
+type MCPConfig struct {
+	Mode      string   `json:"mode,omitempty"`
+	Command   string   `json:"command,omitempty"`
+	Args      []string `json:"args,omitempty"`
+	URL       string   `json:"url,omitempty"`
+	Token     string   `json:"token,omitempty"`
+	Workspace string   `json:"workspace,omitempty"`
+}
+
 type Config struct {
-	APIKey             *string  `json:"api_key,omitempty"`
-	SelectedModel      *string  `json:"selected_model,omitempty"`
-	EnableGitmoji      *bool    `json:"enable_gitmoji,omitempty"`
-	UpdateGitignore    *bool    `json:"update_gitignore,omitempty"`
-	SecureMode         *bool    `json:"secure_mode,omitempty"`
-	SecureDetectPII    *bool    `json:"secure_detect_pii,omitempty"`
-	SecureDetectBulky  *bool    `json:"secure_detect_bulky,omitempty"`
-	SkipConfirmation   *bool    `json:"skip_confirmation,omitempty"`
-	PreferNoReplyEmail *bool    `json:"prefer_noreply_email,omitempty"`
-	EnableForkSync     *bool    `json:"enable_fork_sync,omitempty"`
-	ForkUsername       *string  `json:"fork_username,omitempty"`
-	GitignorePatterns  []string `json:"gitignore_patterns,omitempty"`
+	APIKey             *string    `json:"api_key,omitempty"`
+	OpenRouterAPIKey   *string    `json:"openrouter_api_key,omitempty"`
+	Provider           *string    `json:"provider,omitempty"`
+	SecretID           *string    `json:"secret_id,omitempty"`
+	MCP                *MCPConfig `json:"mcp,omitempty"`
+	SelectedModel      *string    `json:"selected_model,omitempty"`
+	EnableGitmoji      *bool      `json:"enable_gitmoji,omitempty"`
+	UpdateGitignore    *bool      `json:"update_gitignore,omitempty"`
+	SecureMode         *bool      `json:"secure_mode,omitempty"`
+	SecureDetectPII    *bool      `json:"secure_detect_pii,omitempty"`
+	SecureDetectBulky  *bool      `json:"secure_detect_bulky,omitempty"`
+	SkipConfirmation   *bool      `json:"skip_confirmation,omitempty"`
+	PreferNoReplyEmail *bool      `json:"prefer_noreply_email,omitempty"`
+	EnableForkSync     *bool      `json:"enable_fork_sync,omitempty"`
+	ForkUsername       *string    `json:"fork_username,omitempty"`
+	GitignorePatterns  []string   `json:"gitignore_patterns,omitempty"`
+}
+
+var (
+	cliProviderOverride string
+	cliSecretIDOverride string
+)
+
+func SetCLIOverrides(provider, secretID string) {
+	cliProviderOverride = provider
+	cliSecretIDOverride = secretID
+}
+
+func applyCLIOverrides(cfg *Config) {
+	if cliProviderOverride != "" {
+		p := cliProviderOverride
+		cfg.Provider = &p
+	}
+	if cliSecretIDOverride != "" {
+		id := cliSecretIDOverride
+		cfg.SecretID = &id
+	}
 }
 
 func DefaultConfig() Config {
 	apiKey := ""
+	openRouterAPIKey := ""
+	provider := "auto"
+	secretID := ""
 	selectedModel := "gpt-4o-mini"
 	enableGitmoji := false
 	updateGitignore := false
@@ -36,6 +73,9 @@ func DefaultConfig() Config {
 
 	return Config{
 		APIKey:             &apiKey,
+		OpenRouterAPIKey:   &openRouterAPIKey,
+		Provider:           &provider,
+		SecretID:           &secretID,
 		SelectedModel:      &selectedModel,
 		EnableGitmoji:      &enableGitmoji,
 		UpdateGitignore:    &updateGitignore,
@@ -101,6 +141,7 @@ func LoadMergedConfig(repoRoot string) (Config, error) {
 	}
 
 	if repoRoot == "" {
+		applyCLIOverrides(&cfg)
 		return cfg, nil
 	}
 
@@ -115,12 +156,45 @@ func LoadMergedConfig(repoRoot string) (Config, error) {
 		}
 	}
 
+	applyCLIOverrides(&cfg)
 	return cfg, nil
 }
 
 func mergeConfigs(base *Config, override Config) {
 	if override.APIKey != nil {
 		base.APIKey = override.APIKey
+	}
+	if override.OpenRouterAPIKey != nil {
+		base.OpenRouterAPIKey = override.OpenRouterAPIKey
+	}
+	if override.Provider != nil {
+		base.Provider = override.Provider
+	}
+	if override.SecretID != nil {
+		base.SecretID = override.SecretID
+	}
+	if override.MCP != nil {
+		if base.MCP == nil {
+			base.MCP = &MCPConfig{}
+		}
+		if override.MCP.Mode != "" {
+			base.MCP.Mode = override.MCP.Mode
+		}
+		if override.MCP.Command != "" {
+			base.MCP.Command = override.MCP.Command
+		}
+		if len(override.MCP.Args) > 0 {
+			base.MCP.Args = override.MCP.Args
+		}
+		if override.MCP.URL != "" {
+			base.MCP.URL = override.MCP.URL
+		}
+		if override.MCP.Token != "" {
+			base.MCP.Token = override.MCP.Token
+		}
+		if override.MCP.Workspace != "" {
+			base.MCP.Workspace = override.MCP.Workspace
+		}
 	}
 	if override.SelectedModel != nil {
 		base.SelectedModel = override.SelectedModel
@@ -188,6 +262,66 @@ func SetAPIKey(key string) error {
 		return err
 	}
 	config.APIKey = &key
+	return SaveConfig(config)
+}
+
+func GetOpenRouterAPIKey() (string, error) {
+	config, err := LoadConfig()
+	if err != nil {
+		return "", err
+	}
+	if config.OpenRouterAPIKey == nil {
+		return "", nil
+	}
+	return *config.OpenRouterAPIKey, nil
+}
+
+func SetOpenRouterAPIKey(key string) error {
+	config, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	config.OpenRouterAPIKey = &key
+	return SaveConfig(config)
+}
+
+func GetProvider() (string, error) {
+	config, err := LoadConfig()
+	if err != nil {
+		return "auto", err
+	}
+	if config.Provider == nil || *config.Provider == "" {
+		return "auto", nil
+	}
+	return *config.Provider, nil
+}
+
+func SetProvider(provider string) error {
+	config, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	config.Provider = &provider
+	return SaveConfig(config)
+}
+
+func GetSecretID() (string, error) {
+	config, err := LoadConfig()
+	if err != nil {
+		return "", err
+	}
+	if config.SecretID == nil {
+		return "", nil
+	}
+	return *config.SecretID, nil
+}
+
+func SetSecretID(secretID string) error {
+	config, err := LoadConfig()
+	if err != nil {
+		return err
+	}
+	config.SecretID = &secretID
 	return SaveConfig(config)
 }
 

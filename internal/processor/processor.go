@@ -14,6 +14,7 @@ import (
 	"github.com/nathfavour/autocommiter.go/internal/git"
 	"github.com/nathfavour/autocommiter.go/internal/gitmoji"
 	"github.com/nathfavour/autocommiter.go/internal/index"
+	"github.com/nathfavour/autocommiter.go/internal/provider"
 	"github.com/nathfavour/autocommiter.go/internal/summarizer"
 	"time"
 )
@@ -415,11 +416,6 @@ func SyncRepoFork(repoPath string, targetUser string) error {
 func GenerateMessage(repoRoot string, accMgr *AccountManager) (string, error) {
 	cfg, _ := config.LoadMergedConfig(repoRoot)
 
-	apiKey := ""
-	if cfg.APIKey != nil {
-		apiKey = *cfg.APIKey
-	}
-
 	// Wait for account discovery to finish (give it a bit of time but don't hang forever)
 	if accMgr != nil {
 		waitChan := make(chan error, 1)
@@ -439,21 +435,37 @@ func GenerateMessage(repoRoot string, accMgr *AccountManager) (string, error) {
 		}
 	}
 
-	token := auth.GetToken(apiKey)
-	if token == "" {
-		return "", fmt.Errorf("authentication failed: please run 'gh auth login' or use 'autocommiter set-api-key'")
+	resolved, err := provider.Resolve(cfg, repoRoot)
+	if err != nil {
+		return "", err
 	}
+	resolvedProvider := resolved.Provider
+	cfg.Provider = &resolvedProvider
 
-	return TryAPIGeneration(repoRoot, token, cfg)
+	return TryAPIGeneration(repoRoot, resolved.APIKey, cfg)
 }
 
 func TryAPIGeneration(repoRoot string, apiKey string, cfg config.Config) (string, error) {
-	model := "gpt-4o-mini"
-	if cfg.SelectedModel != nil {
-		model = *cfg.SelectedModel
+	providerName := api.ProviderGitHub
+	if cfg.Provider != nil {
+		normalized := provider.Normalize(*cfg.Provider)
+		if normalized != "" && normalized != "auto" {
+			providerName = normalized
+		}
 	}
 
-	color.New(color.FgCyan).Fprint(os.Stderr, "🤖 Generating with model: ")
+	model := "gpt-4o-mini"
+	if providerName == api.ProviderOpenRouter {
+		model = "openai/gpt-4o-mini"
+	}
+	if cfg.SelectedModel != nil && strings.TrimSpace(*cfg.SelectedModel) != "" {
+		model = strings.TrimSpace(*cfg.SelectedModel)
+	}
+	if providerName == api.ProviderOpenRouter {
+		model = api.OpenRouterModelID(model)
+	}
+
+	color.New(color.FgCyan).Fprintf(os.Stderr, "🤖 Generating with %s model: ", providerName)
 	color.New(color.FgCyan, color.Faint).Fprintln(os.Stderr, model, "...")
 
 	branch, _ := git.GetCurrentBranch(repoRoot)
@@ -474,7 +486,7 @@ func TryAPIGeneration(repoRoot string, apiKey string, cfg config.Config) (string
 	// Increased limit from 400 to 12000 to give the LLM much more context
 	compressedJSON := summarizer.CompressToJSON(fileChanges, 12000)
 
-	message, err := api.GenerateCommitMessage(apiKey, branch, fileNames, compressedJSON, model)
+	message, err := api.GenerateCommitMessageForProvider(providerName, apiKey, branch, fileNames, compressedJSON, model)
 	if err != nil {
 		return "", err
 	}
